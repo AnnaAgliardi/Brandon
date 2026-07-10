@@ -28,10 +28,11 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({ sessions })
     } catch (error: any) {
         console.error('Error fetching sessions:', error)
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        if (error.name === 'AuthError') {
+            return NextResponse.json({ error: error.message }, { status: 401 })
+        }
+
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }
 
@@ -64,9 +65,10 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ session })
     } catch (error: any) {
         console.error('Error creating session:', error)
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        if (error.name === 'AuthError') {
+            return NextResponse.json({ error: error.message }, { status: 401 })
+        }
+
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }

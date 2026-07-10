@@ -4,6 +4,16 @@ import { requireAuth } from '@/lib/auth-helpers'
 import { analyzeImage, generateChatResponse } from '@/lib/gemini'
 import { generateEmbedding } from '@/lib/openai'
 import { queryVectors } from '@/lib/pinecone'
+import { rerankCandidates } from '@/lib/rerank'
+import { checkRateLimit, isRateLimited } from '@/lib/rate-limit'
+import { v4 as uuidv4 } from 'uuid'
+
+const VALID_IMAGE_TYPES: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+}
+const MAX_IMAGE_SIZE = 10 * 1024 * 1024 // 10MB
 
 export async function POST(request: NextRequest) {
     try {
@@ -21,19 +31,62 @@ export async function POST(request: NextRequest) {
 
         const user = await requireAuth(supabase)
 
+        // Rate limiting — image analysis is the most expensive endpoint
+        // (Gemini Vision + embedding + Pinecone + Gemini chat per call).
+        const rateLimitInfo = checkRateLimit(user.id)
+        if (isRateLimited(rateLimitInfo)) {
+            return NextResponse.json(
+                {
+                    error: 'Rate limit exceeded',
+                    reset: new Date(rateLimitInfo.reset).toISOString(),
+                },
+                { status: 429 }
+            )
+        }
+
         // 2. Parse FormData
         const formData = await request.formData()
-        const image = formData.get('image') as File
-        const query = formData.get('query') as string | null
-        const sessionId = formData.get('session_id') as string | null
+        const image = formData.get('image') as File | null
+        const rawQuery = formData.get('query')
+        const rawSessionId = formData.get('session_id')
+        const query = typeof rawQuery === 'string' ? rawQuery.slice(0, 4000) : null
+        const sessionId = typeof rawSessionId === 'string' ? rawSessionId : null
 
-        if (!image) {
+        if (!image || typeof image === 'string') {
             return NextResponse.json({ error: 'No image provided' }, { status: 400 })
         }
 
-        // Handle Session
+        // Validate file type and size before touching storage or Gemini
+        const fileExt = VALID_IMAGE_TYPES[image.type]
+        if (!fileExt) {
+            return NextResponse.json(
+                { error: 'Invalid file type. Only JPEG, PNG, and WebP are supported.' },
+                { status: 400 }
+            )
+        }
+        if (image.size > MAX_IMAGE_SIZE) {
+            return NextResponse.json(
+                { error: 'File size too large. Maximum size is 10MB.' },
+                { status: 400 }
+            )
+        }
+
+        // Handle Session. When a session_id is supplied, verify it belongs to
+        // the caller (RLS-scoped lookup) so messages can't be attached to
+        // another user's session.
         let currentSessionId = sessionId
-        let isNewSession = false
+        if (currentSessionId) {
+            const { data: ownedSession } = await supabase
+                .from('chat_sessions')
+                .select('id')
+                .eq('id', currentSessionId)
+                .eq('user_id', user.id)
+                .maybeSingle()
+
+            if (!ownedSession) {
+                currentSessionId = null
+            }
+        }
 
         if (!currentSessionId) {
             // Create new session if none provided
@@ -48,10 +101,9 @@ export async function POST(request: NextRequest) {
 
             if (sessionError) throw sessionError
             currentSessionId = newSession.id
-            isNewSession = true
         } else {
-            // Update existing session timestamp
-            await supabase
+            // Bump the session timestamp without blocking the analysis path
+            void supabase
                 .from('chat_sessions')
                 .update({ updated_at: new Date().toISOString() })
                 .eq('id', currentSessionId)
@@ -67,17 +119,29 @@ export async function POST(request: NextRequest) {
         // the user's session client (anon key) fails for non-admin chat users
         // with "new row violates row-level security policy". This mirrors the
         // admin ingestion route, which also uploads to storage via service role.
-        const fileName = `${user.id}/${Date.now()}-${image.name}`
+        //
+        // The object name is generated server-side (never from the client
+        // filename, which could contain path traversal sequences).
+        const fileName = `${user.id}/${uuidv4()}.${fileExt}`
         const supabaseAdmin = createClient(
             process.env.NEXT_PUBLIC_SUPABASE_URL!,
             process.env.SUPABASE_SERVICE_ROLE_KEY!
         )
-        const { error: uploadError } = await supabaseAdmin.storage
+
+        // The upload and the Gemini Vision analysis are independent — run them
+        // in parallel instead of back-to-back.
+        const uploadPromise = supabaseAdmin.storage
             .from('assets-preview')
             .upload(fileName, buffer, {
                 contentType: mimeType,
-                upsert: false
+                upsert: false,
             })
+
+        // 4. Analyze with Gemini Vision (concurrent with the upload)
+        const [{ error: uploadError }, analysis] = await Promise.all([
+            uploadPromise,
+            analyzeImage(buffer, mimeType),
+        ])
 
         if (uploadError) {
             console.error('Error uploading image:', uploadError)
@@ -87,10 +151,6 @@ export async function POST(request: NextRequest) {
         // references a non-existent object.
         const imagePath = uploadError ? null : fileName
 
-        // 4. Analyze with Gemini Vision
-        console.log('Analyzing image with Gemini Vision...')
-        const analysis = await analyzeImage(buffer, mimeType)
-
         // Combine user query with image analysis if present
         // Note: analysis object has 'summary', not 'llm_description'
         const imageDescription = `${analysis.summary}. Subjects: ${analysis.subjects.join(', ')}. Keywords: ${analysis.keywords.join(', ')}`
@@ -98,8 +158,6 @@ export async function POST(request: NextRequest) {
         const searchContext = query
             ? `User query: "${query}". Image content: ${imageDescription}`
             : imageDescription
-
-        console.log('Analysis complete. Generating embedding...')
 
         // 5. Generate Embedding & Search
         const embedding = await generateEmbedding(searchContext)
@@ -110,57 +168,15 @@ export async function POST(request: NextRequest) {
             { status: 'approved' }
         )
 
-        // 6. Rank Results (Recency + Similarity)
-        const THREE_YEARS_MS = 3 * 365 * 24 * 60 * 60 * 1000
-        const now = Date.now()
-        const ALPHA = 0.7 // Slightly lower alpha to give more weight to recency/diversity for visual search
-
-        const candidates = pineconeResults.map((result: any) => {
-            const purchaseDateMs = result.metadata.image_purchase_date || now
-            const age = now - purchaseDateMs
-            const recencyScore = Math.max(0, 1 - age / THREE_YEARS_MS)
-            const combinedScore = ALPHA * result.score + (1 - ALPHA) * recencyScore
-
-            return {
-                ...result.metadata,
-                similarity: result.score,
-                recencyScore,
-                combinedScore,
-            }
-        })
-
-        candidates.sort((a, b) => b.combinedScore - a.combinedScore)
-        const topCandidates = candidates.slice(0, 7)
+        // 6. Rank Results (shared reranker: similarity + query-aware recency)
+        const ranked = await rerankCandidates(searchContext, pineconeResults as any[])
+        const topCandidates = ranked.slice(0, 7)
 
         // 7. Generate Response
-        console.log('Generating chat response...')
         const geminiResponse = await generateChatResponse(
             searchContext,
             topCandidates
         )
-
-        // 8. Save Interaction (Optional: Save image to storage if needed, currently just saving text)
-        // We save the analysis as the user content to provide context in history
-        const userContent = query
-            ? `[Image Upload] ${query} \n\nImage Analysis: ${analysis.summary}`
-            : `[Image Upload] Image Analysis: ${analysis.summary}`
-
-        await supabase.from('chat_messages').insert({
-            user_id: user.id,
-            session_id: currentSessionId, // Link to session
-            role: 'user',
-            content: userContent,
-            image_url: imagePath, // Save storage path
-        })
-
-
-        await supabase.from('chat_messages').insert({
-            user_id: user.id,
-            session_id: currentSessionId, // Link to session
-            role: 'assistant',
-            content: geminiResponse.assistant_message,
-            assets: geminiResponse.assets,
-        })
 
         // Enrich assets with full metadata from candidates
         const enrichedAssets = geminiResponse.assets.map((asset: any) => {
@@ -181,6 +197,32 @@ export async function POST(request: NextRequest) {
             return asset
         })
 
+        // 8. Save Interaction — both messages in a single insert
+        const userContent = query
+            ? `[Image Upload] ${query} \n\nImage Analysis: ${analysis.summary}`
+            : `[Image Upload] Image Analysis: ${analysis.summary}`
+
+        const { error: insertError } = await supabase.from('chat_messages').insert([
+            {
+                user_id: user.id,
+                session_id: currentSessionId,
+                role: 'user',
+                content: userContent,
+                image_url: imagePath, // Save storage path
+            },
+            {
+                user_id: user.id,
+                session_id: currentSessionId,
+                role: 'assistant',
+                content: geminiResponse.assistant_message,
+                assets: enrichedAssets,
+            },
+        ])
+
+        if (insertError) {
+            console.error('Failed to save chat messages:', insertError)
+        }
+
         return NextResponse.json({
             session_id: currentSessionId, // Return session ID
             assistant_message: geminiResponse.assistant_message,
@@ -191,8 +233,11 @@ export async function POST(request: NextRequest) {
 
     } catch (error: any) {
         console.error('Error in analyze-image:', error)
+        if (error.name === 'AuthError') {
+            return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
+        }
         return NextResponse.json(
-            { error: error.message || 'Internal server error' },
+            { error: 'Failed to analyze image. Please try again.' },
             { status: 500 }
         )
     }

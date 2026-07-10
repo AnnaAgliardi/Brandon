@@ -122,8 +122,11 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error('Error in ingest:', error)
 
-    if (error.message === 'Admin access required') {
-      return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
+    if (error.name === 'AuthError') {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.message === 'Admin access required' ? 403 : 401 }
+      )
     }
 
     if (error.name === 'ZodError') {
@@ -133,9 +136,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    return NextResponse.json(
-      { error: error.message || 'Internal server error' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

@@ -26,10 +26,10 @@ export async function GET(request: NextRequest) {
         // Verify admin role
         await requireAdmin(supabase)
 
-        // Get query params
+        // Get query params (clamped to sane bounds)
         const { searchParams } = new URL(request.url)
-        const page = parseInt(searchParams.get('page') || '1')
-        const limit = parseInt(searchParams.get('limit') || '50')
+        const page = Math.max(1, parseInt(searchParams.get('page') || '1') || 1)
+        const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '50') || 50))
         const status = searchParams.get('status')
         const brand = searchParams.get('brand')
         const region = searchParams.get('region')
@@ -84,13 +84,13 @@ export async function GET(request: NextRequest) {
     } catch (error: any) {
         console.error('Error in GET /api/admin/assets:', error)
 
-        if (error.message === 'Admin access required') {
-            return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
+        if (error.name === 'AuthError') {
+            return NextResponse.json(
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
+            )
         }
 
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }

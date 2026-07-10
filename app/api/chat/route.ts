@@ -6,7 +6,7 @@ import { queryVectors } from '@/lib/pinecone'
 import { generateChatResponse } from '@/lib/gemini'
 import { rerankCandidates } from '@/lib/rerank'
 import { ChatRequestSchema, BrandonAsset } from '@/lib/types'
-import { checkRateLimit, isRateLimited, getRateLimitHeaders } from '@/lib/rate-limit'
+import { checkRateLimit, isRateLimited } from '@/lib/rate-limit'
 
 // Helper to create SSE response
 function createSSEResponse() {
@@ -37,11 +37,13 @@ export async function POST(request: NextRequest) {
   // Process the request asynchronously
   processRequest(request, send, close).catch((error) => {
     console.error('Error processing request:', error)
-    send({
-      type: 'error',
-      data: { error: error.message || 'Internal server error' },
-    })
-    close()
+    // The stream may already be closed; never let this throw unhandled.
+    try {
+      send({ type: 'error', data: { error: 'Internal server error' } })
+      close()
+    } catch {
+      // stream already closed
+    }
   })
 
   return new NextResponse(stream, {
@@ -97,31 +99,53 @@ async function processRequest(
       return
     }
 
-    // Parse and validate request
+    // Parse and validate request. Only the recent turns matter for retrieval,
+    // so slice long conversations down before validating instead of rejecting
+    // them.
     const body = await request.json()
-    // We manually extract session_id since it's not in ChatRequestSchema yet or we need to update schema
-    // For now, let's trust the body structure or update schema later.
-    // Let's assume body has messages and optional session_id
-    const { messages, session_id } = body
+    if (Array.isArray(body?.messages) && body.messages.length > 50) {
+      body.messages = body.messages.slice(-50)
+    }
+    const parsed = ChatRequestSchema.safeParse(body)
 
-    if (!messages || !Array.isArray(messages) || messages.length === 0) {
-      send({ type: 'error', data: { error: 'No messages provided' } })
+    if (!parsed.success) {
+      send({ type: 'error', data: { error: 'Invalid request' } })
       close()
       return
     }
 
+    const { messages, session_id } = parsed.data
+
     const lastMessage = messages[messages.length - 1]
+    if (lastMessage.role !== 'user' || !lastMessage.content.trim()) {
+      send({ type: 'error', data: { error: 'No user message provided' } })
+      close()
+      return
+    }
     const userMessageContent = lastMessage.content
 
-    // Handle Session
+    // Handle Session. When a session_id is supplied, verify it belongs to the
+    // caller (the user-scoped client enforces RLS on the lookup) so messages
+    // can't be attached to another user's session.
     let currentSessionId = session_id
-    let isNewSession = false
+    if (currentSessionId) {
+      const { data: ownedSession } = await supabase
+        .from('chat_sessions')
+        .select('id')
+        .eq('id', currentSessionId)
+        .eq('user_id', user.id)
+        .maybeSingle()
+
+      if (!ownedSession) {
+        currentSessionId = null
+      }
+    }
 
     // Build a retrieval query from the last couple of user turns so follow-ups
     // ("show me more like that", "the red one") keep context. The embedding is
     // started immediately so the OpenAI round-trip overlaps the session writes.
-    const recentUserTurns = (messages as any[])
-      .filter((m) => m?.role === 'user' && typeof m.content === 'string' && m.content.trim())
+    const recentUserTurns = messages
+      .filter((m) => m.role === 'user' && m.content.trim())
       .slice(-2)
       .map((m) => m.content.trim())
     const retrievalQuery = recentUserTurns.join('\n') || userMessageContent
@@ -140,7 +164,6 @@ async function processRequest(
 
       if (sessionError) throw sessionError
       currentSessionId = newSession.id
-      isNewSession = true
     } else {
       // Bump the session timestamp without blocking the search path
       void supabase
@@ -246,10 +269,12 @@ async function processRequest(
     close()
   } catch (error: any) {
     console.error('Error in chat POST:', error)
-    send({
-      type: 'error',
-      data: { error: error.message || 'Internal server error' },
-    })
+    // Don't echo internal error details to the client
+    const message =
+      error.name === 'AuthError'
+        ? 'Not authenticated'
+        : 'Something went wrong while processing your request. Please try again.'
+    send({ type: 'error', data: { error: message } })
     close()
   }
 }

@@ -63,7 +63,7 @@ export default function LoginPage() {
     setError(null)
 
     try {
-      const { error } = await supabase.auth.signInWithPassword({
+      const { data, error } = await supabase.auth.signInWithPassword({
         email,
         password,
       })
@@ -71,6 +71,19 @@ export default function LoginPage() {
       if (error) {
         setError(error.message)
         return
+      }
+
+      // Backfill the server-assigned role for accounts that signed up without
+      // an immediate session (e.g. email confirmation). No-op once assigned.
+      if (data.session) {
+        try {
+          await fetch('/api/auth/assign-role', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${data.session.access_token}` },
+          })
+        } catch (roleError) {
+          console.error('Failed to assign role:', roleError)
+        }
       }
 
       router.push('/chat')

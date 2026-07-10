@@ -78,3 +78,15 @@ export async function deleteVector(id: string) {
     throw new Error('Failed to delete vector')
   }
 }
+
+export async function deleteVectors(ids: string[]) {
+  if (ids.length === 0) return { success: true }
+  try {
+    const index = getPineconeIndex()
+    await index.deleteMany(ids)
+    return { success: true }
+  } catch (error) {
+    console.error('Error deleting vectors from Pinecone:', error)
+    throw new Error('Failed to delete vectors')
+  }
+}

@@ -149,11 +149,14 @@ export type ChatMessage = z.infer<typeof ChatMessageSchema>
 // Chat request/response types
 export const ChatRequestMessageSchema = z.object({
   role: ChatMessageRoleSchema,
-  content: z.string(),
+  content: z.string().max(8000, 'Message too long'),
 })
 
+// The client sends the whole conversation; the server slices it to a recent
+// window before validating, so no max() on the array here.
 export const ChatRequestSchema = z.object({
-  messages: z.array(ChatRequestMessageSchema),
+  messages: z.array(ChatRequestMessageSchema).min(1, 'No messages provided'),
+  session_id: z.string().uuid().optional().nullable(),
 })
 
 export type ChatRequest = z.infer<typeof ChatRequestSchema>

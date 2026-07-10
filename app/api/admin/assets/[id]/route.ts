@@ -4,8 +4,38 @@ import { requireAdmin } from '@/lib/auth-helpers'
 import { upsertVector, deleteVector } from '@/lib/pinecone'
 import { generateEmbedding } from '@/lib/openai'
 import { analyzeImage } from '@/lib/gemini'
-import { PineconeMetadata } from '@/lib/types'
+import { PineconeMetadata, UsageRights, AssetStatus } from '@/lib/types'
 import sharp from 'sharp'
+import { v4 as uuidv4 } from 'uuid'
+
+const VALID_IMAGE_TYPES: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+}
+const MAX_IMAGE_SIZE = 10 * 1024 * 1024 // 10MB
+
+// Only these text fields may be updated from the form; anything else in the
+// FormData (including File values) is ignored.
+const UPDATABLE_TEXT_FIELDS = [
+    'usage_rights',
+    'status',
+    'image_purchase_date',
+    'image_capture_date',
+    'license_type_usage',
+    'license_type_subscription',
+    'dam_id',
+    'url',
+    'file_name',
+    'acquired_at',
+    'partner',
+    'client',
+    'brand',
+    'collection',
+    'region_representation',
+    'location',
+    'campaign',
+] as const
 
 export async function PATCH(
     request: NextRequest,
@@ -38,14 +68,23 @@ export async function PATCH(
 
         // Parse FormData
         const formData = await request.formData()
-        const newImage = formData.get('newImage') as File | null
+        const newImage = formData.get('newImage')
 
-        // Extract metadata fields from FormData
-        const metadata: any = {}
-        for (const [key, value] of formData.entries()) {
-            if (key !== 'newImage' && value) {
+        // Extract only the allowed text fields from FormData
+        const metadata: Record<string, string> = {}
+        for (const key of UPDATABLE_TEXT_FIELDS) {
+            const value = formData.get(key)
+            if (typeof value === 'string' && value) {
                 metadata[key] = value
             }
+        }
+
+        // Validate constrained enums up front (clear 400 instead of a DB error)
+        if (metadata.usage_rights && !UsageRights.safeParse(metadata.usage_rights).success) {
+            return NextResponse.json({ error: 'Invalid usage_rights value' }, { status: 400 })
+        }
+        if (metadata.status && !AssetStatus.safeParse(metadata.status).success) {
+            return NextResponse.json({ error: 'Invalid status value' }, { status: 400 })
         }
 
         // Use service role client for database operations
@@ -71,67 +110,98 @@ export async function PATCH(
         let tags = existingAsset.tags
 
         // Handle image replacement
-        if (newImage) {
-            const timestamp = Date.now()
-            const fileName = `asset_${timestamp}`
+        if (newImage && typeof newImage !== 'string') {
+            // Validate file type and size before touching storage or Gemini
+            const fileExt = VALID_IMAGE_TYPES[newImage.type]
+            if (!fileExt) {
+                return NextResponse.json(
+                    { error: 'Invalid file type. Only JPEG, PNG, and WebP are supported.' },
+                    { status: 400 }
+                )
+            }
+            if (newImage.size > MAX_IMAGE_SIZE) {
+                return NextResponse.json(
+                    { error: 'File size too large. Maximum size is 10MB.' },
+                    { status: 400 }
+                )
+            }
 
             // Convert File to Buffer
             const arrayBuffer = await newImage.arrayBuffer()
             const buffer = Buffer.from(arrayBuffer)
 
-            // Upload full image
-            const fullPath = `${fileName}.jpg`
-            const { error: fullUploadError } = await supabaseAdmin.storage
+            const fileName = `asset_${uuidv4()}`
+            const fullPath = `${fileName}.${fileExt}`
+            const previewPath = `${fileName}_preview.jpg`
+
+            // The full upload and the Gemini analysis only need the buffer, so
+            // run them while Sharp generates the preview.
+            const fullUploadPromise = supabaseAdmin.storage
                 .from('assets-full')
                 .upload(fullPath, buffer, {
-                    contentType: 'image/jpeg',
-                    upsert: true,
+                    contentType: newImage.type,
+                    upsert: false,
                 })
+            const analysisPromise = analyzeImage(buffer, newImage.type)
 
-            if (fullUploadError) {
-                console.error('Error uploading full image:', fullUploadError)
-                throw new Error('Failed to upload full image')
-            }
-
-            // Generate preview (512px max)
+            // Generate preview (512px max), then start its upload
             const previewBuffer = await sharp(buffer)
                 .resize(512, 512, { fit: 'inside', withoutEnlargement: true })
                 .jpeg({ quality: 85 })
                 .toBuffer()
-
-            const previewPath = `${fileName}_preview.jpg`
-            const { error: previewUploadError } = await supabaseAdmin.storage
+            const previewUploadPromise = supabaseAdmin.storage
                 .from('assets-preview')
                 .upload(previewPath, previewBuffer, {
                     contentType: 'image/jpeg',
-                    upsert: true,
+                    upsert: false,
                 })
 
-            if (previewUploadError) {
-                console.error('Error uploading preview:', previewUploadError)
+            const [fullUpload, previewUpload, analysisResult] = await Promise.all([
+                fullUploadPromise,
+                previewUploadPromise,
+                analysisPromise,
+            ])
+
+            if (fullUpload.error) {
+                console.error('Error uploading full image:', fullUpload.error)
+                throw new Error('Failed to upload full image')
+            }
+            if (previewUpload.error) {
+                console.error('Error uploading preview:', previewUpload.error)
                 throw new Error('Failed to upload preview')
             }
 
-            // Analyze new image with Gemini
-            const analysisResult = await analyzeImage(buffer, 'image/jpeg')
-            llmDescription = analysisResult.description
-            tags = analysisResult.tags
+            // The vision response has summary/subjects/mood/keywords (not
+            // description/tags) — build the searchable description the same
+            // way ingestion does.
+            llmDescription = `${analysisResult.summary}. This image features ${analysisResult.subjects.join(', ')} with a ${analysisResult.mood.join(', ')} mood. The setting is ${analysisResult.setting.environment} during ${analysisResult.setting.time_of_day}. Composition: ${analysisResult.composition.orientation} orientation, ${analysisResult.composition.shot_type} shot. Suitable for ${analysisResult.usage.typical_channels.join(', ')}.`
+            tags = [
+                ...analysisResult.subjects,
+                ...analysisResult.mood,
+                ...analysisResult.keywords,
+            ]
 
-            // Delete old images
+            // Delete old images (best-effort, in parallel)
+            const oldRemovals: Promise<any>[] = []
             if (existingAsset.storage_path) {
-                await supabaseAdmin.storage
-                    .from('assets-full')
-                    .remove([existingAsset.storage_path])
+                oldRemovals.push(
+                    supabaseAdmin.storage.from('assets-full').remove([existingAsset.storage_path])
+                )
             }
             if (existingAsset.preview_path) {
-                await supabaseAdmin.storage
-                    .from('assets-preview')
-                    .remove([existingAsset.preview_path])
+                oldRemovals.push(
+                    supabaseAdmin.storage.from('assets-preview').remove([existingAsset.preview_path])
+                )
             }
+            await Promise.allSettled(oldRemovals)
 
             updatedStoragePath = fullPath
             updatedPreviewPath = previewPath
         }
+
+        // Start the embedding now — it only needs the (possibly updated)
+        // description and can run while the database update is in flight.
+        const embeddingPromise = generateEmbedding(llmDescription)
 
         // Update asset in database
         const { data: asset, error: updateError } = await supabaseAdmin
@@ -202,25 +272,22 @@ export async function PATCH(
             image_capture_date: new Date(asset.image_capture_date).getTime(),
         }
 
-        // Regenerate embedding and update Pinecone
-        const embedding = await generateEmbedding(asset.llm_description)
+        // Regenerate embedding (started before the update) and update Pinecone
+        const embedding = await embeddingPromise
         await upsertVector(asset.id, embedding, pineconeMetadata)
 
         return NextResponse.json({ success: true, asset })
     } catch (error: any) {
         console.error('Error in PATCH /api/admin/assets/[id]:', error)
 
-        if (error.message === 'Admin access required') {
+        if (error.name === 'AuthError') {
             return NextResponse.json(
-                { error: 'Admin access required' },
-                { status: 403 }
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
             )
         }
 
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }
 
@@ -284,16 +351,18 @@ export async function DELETE(
             )
         }
 
-        // Delete from Supabase storage
-        await supabaseAdmin.storage
-            .from('assets-full')
-            .remove([asset.storage_path])
-        await supabaseAdmin.storage
-            .from('assets-preview')
-            .remove([asset.preview_path])
-
-        // Delete from Pinecone
-        await deleteVector(id)
+        // Delete storage objects and the Pinecone vector concurrently; each is
+        // best-effort cleanup once the database row is gone.
+        const results = await Promise.allSettled([
+            supabaseAdmin.storage.from('assets-full').remove([asset.storage_path]),
+            supabaseAdmin.storage.from('assets-preview').remove([asset.preview_path]),
+            deleteVector(id),
+        ])
+        for (const result of results) {
+            if (result.status === 'rejected') {
+                console.error('Asset cleanup step failed:', result.reason)
+            }
+        }
 
         return NextResponse.json({
             success: true,
@@ -302,16 +371,13 @@ export async function DELETE(
     } catch (error: any) {
         console.error('Error in DELETE /api/admin/assets/[id]:', error)
 
-        if (error.message === 'Admin access required') {
+        if (error.name === 'AuthError') {
             return NextResponse.json(
-                { error: 'Admin access required' },
-                { status: 403 }
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
             )
         }
 
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }

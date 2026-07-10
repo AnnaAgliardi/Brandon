@@ -48,6 +48,14 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // Validate file size (10MB max)
+    if (imageFile.size > 10 * 1024 * 1024) {
+      return NextResponse.json(
+        { error: 'File size too large. Maximum size is 10MB.' },
+        { status: 400 }
+      )
+    }
+
     // Convert File to Buffer
     const arrayBuffer = await imageFile.arrayBuffer()
     const imageBuffer = Buffer.from(arrayBuffer)
@@ -144,13 +152,13 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error('Error in generate-description:', error)
 
-    if (error.message === 'Admin access required') {
-      return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
+    if (error.name === 'AuthError') {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.message === 'Admin access required' ? 403 : 401 }
+      )
     }
 
-    return NextResponse.json(
-      { error: error.message || 'Internal server error' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

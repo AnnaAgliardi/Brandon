@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { requireAdmin } from '@/lib/auth-helpers'
-import { deleteVector } from '@/lib/pinecone'
+import { deleteVectors } from '@/lib/pinecone'
+import { z } from 'zod'
+
+const BulkDeleteSchema = z.object({
+    assetIds: z.array(z.string().uuid()).min(1).max(200),
+})
 
 export async function POST(request: NextRequest) {
     try {
@@ -28,14 +33,15 @@ export async function POST(request: NextRequest) {
         await requireAdmin(supabase)
 
         const body = await request.json()
-        const { assetIds } = body
+        const parsedBody = BulkDeleteSchema.safeParse(body)
 
-        if (!assetIds || !Array.isArray(assetIds) || assetIds.length === 0) {
+        if (!parsedBody.success) {
             return NextResponse.json(
                 { error: 'Invalid asset IDs provided' },
                 { status: 400 }
             )
         }
+        const { assetIds } = parsedBody.data
 
         // Use service role client
         const supabaseAdmin = createClient(
@@ -75,21 +81,25 @@ export async function POST(request: NextRequest) {
             )
         }
 
-        // Delete from Supabase storage
+        // Delete storage objects and Pinecone vectors concurrently; each is
+        // best-effort cleanup once the database rows are gone.
         const fullPaths = assets.map((a) => a.storage_path)
         const previewPaths = assets.map((a) => a.preview_path)
 
-        await supabaseAdmin.storage.from('assets-full').remove(fullPaths)
-        await supabaseAdmin.storage.from('assets-preview').remove(previewPaths)
+        const [fullResult, previewResult, vectorResult] = await Promise.allSettled([
+            supabaseAdmin.storage.from('assets-full').remove(fullPaths),
+            supabaseAdmin.storage.from('assets-preview').remove(previewPaths),
+            deleteVectors(assets.map((a) => a.id)),
+        ])
 
-        // Delete from Pinecone
-        for (const asset of assets) {
-            try {
-                await deleteVector(asset.id)
-            } catch (error) {
-                console.error(`Failed to delete vector for asset ${asset.id}:`, error)
-                // Continue with other deletions
-            }
+        if (fullResult.status === 'rejected') {
+            console.error('Failed to delete full images:', fullResult.reason)
+        }
+        if (previewResult.status === 'rejected') {
+            console.error('Failed to delete previews:', previewResult.reason)
+        }
+        if (vectorResult.status === 'rejected') {
+            console.error('Failed to delete vectors:', vectorResult.reason)
         }
 
         return NextResponse.json({
@@ -100,13 +110,13 @@ export async function POST(request: NextRequest) {
     } catch (error: any) {
         console.error('Error in POST /api/admin/assets/bulk-delete:', error)
 
-        if (error.message === 'Admin access required') {
-            return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
+        if (error.name === 'AuthError') {
+            return NextResponse.json(
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
+            )
         }
 
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }

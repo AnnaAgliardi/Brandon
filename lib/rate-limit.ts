@@ -9,6 +9,22 @@ interface RateLimitStore {
 
 const store: RateLimitStore = {}
 
+// Sweep expired entries periodically so the store doesn't grow unbounded
+// with identifiers that never return (entries are otherwise only cleaned up
+// when the same identifier makes another request).
+const SWEEP_INTERVAL_MS = 5 * 60 * 1000
+let lastSweep = Date.now()
+
+function sweepExpired(now: number) {
+  if (now - lastSweep < SWEEP_INTERVAL_MS) return
+  lastSweep = now
+  for (const key of Object.keys(store)) {
+    if (store[key].resetTime < now) {
+      delete store[key]
+    }
+  }
+}
+
 export interface RateLimitConfig {
   windowMs: number
   maxRequests: number
@@ -25,6 +41,8 @@ export function checkRateLimit(
 ): RateLimitInfo {
   const now = Date.now()
   const key = identifier
+
+  sweepExpired(now)
 
   // Clean up expired entries
   if (store[key] && store[key].resetTime < now) {
