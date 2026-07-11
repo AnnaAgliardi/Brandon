@@ -86,7 +86,7 @@ async function processRequest(
     const user = await requireAuth(supabase)
 
     // Rate limiting
-    const rateLimitInfo = checkRateLimit(user.id)
+    const rateLimitInfo = await checkRateLimit(user.id)
     if (isRateLimited(rateLimitInfo)) {
       send({
         type: 'error',

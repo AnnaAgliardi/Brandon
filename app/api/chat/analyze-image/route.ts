@@ -33,7 +33,7 @@ export async function POST(request: NextRequest) {
 
         // Rate limiting — image analysis is the most expensive endpoint
         // (Gemini Vision + embedding + Pinecone + Gemini chat per call).
-        const rateLimitInfo = checkRateLimit(user.id)
+        const rateLimitInfo = await checkRateLimit(user.id)
         if (isRateLimited(rateLimitInfo)) {
             return NextResponse.json(
                 {
