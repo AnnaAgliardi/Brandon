@@ -26,25 +26,20 @@ export async function GET(request: NextRequest) {
         // Verify authentication (any authenticated user)
         await requireAuth(supabase)
 
-        // Get query params
+        // Get query params (clamped to sane bounds)
         const { searchParams } = new URL(request.url)
-        const page = parseInt(searchParams.get('page') || '1')
-        const limit = parseInt(searchParams.get('limit') || '50')
+        const page = Math.max(1, parseInt(searchParams.get('page') || '1') || 1)
+        const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '50') || 50))
         const status = searchParams.get('status')
         const brand = searchParams.get('brand')
         const region = searchParams.get('region')
 
-        // Use service role client for database access (bypassing RLS for read-only view controlled here)
-        // Note: In a production app with strict RLS, we might use the user's client, 
-        // but here we want to ensure they can see assets even if RLS is strict for admins.
-        // Given the requirement is "view-only", we'll fetch all assets but only expose GET.
-        const supabaseAdmin = createClient(
-            process.env.NEXT_PUBLIC_SUPABASE_URL!,
-            process.env.SUPABASE_SERVICE_ROLE_KEY!
-        )
-
+        // Query with the caller's own client so RLS applies: regular users can
+        // only read approved assets, admins can read everything. Using the
+        // service role here would leak draft/archived/internal-only assets to
+        // any authenticated user.
         // Build query
-        let query = supabaseAdmin
+        let query = supabase
             .from('assets')
             .select('*', { count: 'exact' })
             .order('created_at', { ascending: false })
@@ -86,9 +81,10 @@ export async function GET(request: NextRequest) {
         })
     } catch (error: any) {
         console.error('Error in GET /api/assets:', error)
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        if (error.name === 'AuthError') {
+            return NextResponse.json({ error: error.message }, { status: 401 })
+        }
+
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }

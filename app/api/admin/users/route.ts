@@ -38,26 +38,28 @@ export async function GET(request: NextRequest) {
 
         if (rolesError) throw rolesError
 
-        // Merge data
-        const usersWithRoles = users.map(user => {
-            const roleData = roles.find(r => r.user_id === user.id)
-            return {
-                id: user.id,
-                email: user.email,
-                full_name: user.user_metadata?.full_name,
-                role: roleData?.role || 'user',
-                created_at: user.created_at,
-                last_sign_in_at: user.last_sign_in_at
-            }
-        })
+        // Merge data (Map lookup instead of a scan per user)
+        const rolesByUserId = new Map(roles.map(r => [r.user_id, r.role]))
+        const usersWithRoles = users.map(user => ({
+            id: user.id,
+            email: user.email,
+            full_name: user.user_metadata?.full_name,
+            role: rolesByUserId.get(user.id) || 'user',
+            created_at: user.created_at,
+            last_sign_in_at: user.last_sign_in_at
+        }))
 
         return NextResponse.json({ users: usersWithRoles })
     } catch (error: any) {
         console.error('Error fetching users:', error)
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        if (error.name === 'AuthError') {
+            return NextResponse.json(
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
+            )
+        }
+
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }
 
@@ -78,7 +80,7 @@ export async function DELETE(request: NextRequest) {
 
         const { user_id } = await request.json()
 
-        if (!user_id) {
+        if (!user_id || typeof user_id !== 'string') {
             return NextResponse.json({ error: 'User ID required' }, { status: 400 })
         }
 
@@ -97,10 +99,14 @@ export async function DELETE(request: NextRequest) {
         return NextResponse.json({ success: true })
     } catch (error: any) {
         console.error('Error deleting user:', error)
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        if (error.name === 'AuthError') {
+            return NextResponse.json(
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
+            )
+        }
+
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }
 
@@ -121,8 +127,12 @@ export async function PATCH(request: NextRequest) {
 
         const { user_id, role } = await request.json()
 
-        if (!user_id || !role) {
-            return NextResponse.json({ error: 'User ID and role required' }, { status: 400 })
+        if (!user_id || typeof user_id !== 'string') {
+            return NextResponse.json({ error: 'User ID required' }, { status: 400 })
+        }
+
+        if (role !== 'admin' && role !== 'user') {
+            return NextResponse.json({ error: 'Role must be "admin" or "user"' }, { status: 400 })
         }
 
         // Prevent self-demotion (optional, but good safety)
@@ -142,9 +152,13 @@ export async function PATCH(request: NextRequest) {
         return NextResponse.json({ success: true })
     } catch (error: any) {
         console.error('Error updating user role:', error)
-        return NextResponse.json(
-            { error: error.message || 'Internal server error' },
-            { status: 500 }
-        )
+        if (error.name === 'AuthError') {
+            return NextResponse.json(
+                { error: error.message },
+                { status: error.message === 'Admin access required' ? 403 : 401 }
+            )
+        }
+
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
     }
 }

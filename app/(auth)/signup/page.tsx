@@ -76,13 +76,6 @@ export default function SignupPage() {
     }
 
     try {
-      // Check if this is the first user
-      const { data: roleData, error: roleError } = await supabase
-        .from('user_roles')
-        .select('*', { count: 'exact', head: true })
-
-      const isFirstUser = !roleError && roleData === null
-
       // Sign up the user
       const { data, error: signUpError } = await supabase.auth.signUp({
         email,
@@ -99,18 +92,18 @@ export default function SignupPage() {
         return
       }
 
-      // Assign role (first user becomes admin)
-      const role = isFirstUser ? 'admin' : 'user'
-
-      const { error: insertError } = await supabase
-        .from('user_roles')
-        .insert({
-          user_id: data.user.id,
-          role,
-        })
-
-      if (insertError) {
-        console.error('Failed to assign role:', insertError)
+      // Role assignment happens server-side (service role decides admin vs
+      // user); the client never chooses its own role. If email confirmation
+      // is enabled there is no session yet — login retries this call.
+      if (data.session) {
+        try {
+          await fetch('/api/auth/assign-role', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${data.session.access_token}` },
+          })
+        } catch (roleError) {
+          console.error('Failed to assign role:', roleError)
+        }
       }
 
       router.push('/chat')

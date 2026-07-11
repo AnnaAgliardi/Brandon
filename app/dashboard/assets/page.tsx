@@ -3,6 +3,8 @@
 import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { getSupabaseClientOrNull } from '@/lib/supabase-browser'
+import { downloadFromStorage } from '@/lib/storage'
+import { StorageImage } from '@/components/storage-image'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -117,20 +119,12 @@ export default function MemberAssetsPage() {
                 : selectedAsset.preview_path
         const bucket = format === 'original' ? 'assets-full' : 'assets-preview'
 
-        const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/${bucket}/${path}`
-
-        // Download
-        const link = document.createElement('a')
-        link.href = url
-        link.download = path.split('/').pop() || 'asset.jpg'
-        link.click()
+        try {
+            await downloadFromStorage(bucket, path)
+        } catch (err) {
+            console.error('Error downloading asset:', err)
+        }
     }
-
-    const getPreviewUrl = (path: string) =>
-        `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/assets-preview/${path}`
-
-    const getFullUrl = (path: string) =>
-        `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/assets-full/${path}`
 
     if (!supabase) {
         return (
@@ -223,8 +217,9 @@ export default function MemberAssetsPage() {
                                     className="cursor-pointer"
                                     onClick={() => handleAssetClick(asset)}
                                 >
-                                    <img
-                                        src={getPreviewUrl(asset.preview_path)}
+                                    <StorageImage
+                                        bucket="assets-preview"
+                                        path={asset.preview_path}
                                         alt="Asset preview"
                                         className="w-full h-48 object-cover"
                                     />
@@ -276,8 +271,9 @@ export default function MemberAssetsPage() {
                         <div className="space-y-6">
                             {/* Image Preview */}
                             <div className="border border-blue-100 rounded-2xl p-4 bg-white/80">
-                                <img
-                                    src={getFullUrl(selectedAsset.storage_path)}
+                                <StorageImage
+                                    bucket="assets-full"
+                                    path={selectedAsset.storage_path}
                                     alt="Full preview"
                                     className="w-full max-h-96 object-contain rounded"
                                 />

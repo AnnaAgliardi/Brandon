@@ -155,19 +155,68 @@ CREATE POLICY "Service role can manage assets"
   WITH CHECK (true);
 
 -- ============================================
--- 3. Chat Messages Table
+-- 3. Chat Sessions Table
+-- ============================================
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  title text,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_updated ON chat_sessions(user_id, updated_at DESC);
+
+ALTER TABLE chat_sessions ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users can read own sessions" ON chat_sessions;
+DROP POLICY IF EXISTS "Users can insert own sessions" ON chat_sessions;
+DROP POLICY IF EXISTS "Users can update own sessions" ON chat_sessions;
+DROP POLICY IF EXISTS "Users can delete own sessions" ON chat_sessions;
+
+CREATE POLICY "Users can read own sessions"
+  ON chat_sessions FOR SELECT
+  TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "Users can insert own sessions"
+  ON chat_sessions FOR INSERT
+  TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "Users can update own sessions"
+  ON chat_sessions FOR UPDATE
+  TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "Users can delete own sessions"
+  ON chat_sessions FOR DELETE
+  TO authenticated
+  USING (auth.uid() = user_id);
+
+-- ============================================
+-- 4. Chat Messages Table
 -- ============================================
 
 CREATE TABLE IF NOT EXISTS chat_messages (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  session_id uuid REFERENCES chat_sessions(id) ON DELETE CASCADE,
   role text NOT NULL CHECK (role IN ('user', 'assistant')),
   content text NOT NULL,
   assets jsonb,
+  image_url text,
   created_at timestamptz DEFAULT now()
 );
 
+-- Columns added after initial deployments (idempotent for existing databases)
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS session_id uuid REFERENCES chat_sessions(id) ON DELETE CASCADE;
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS image_url text;
+
 CREATE INDEX IF NOT EXISTS idx_chat_messages_user_created ON chat_messages(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_created ON chat_messages(session_id, created_at);
 
 -- Enable Row Level Security
 ALTER TABLE chat_messages ENABLE ROW LEVEL SECURITY;
@@ -196,7 +245,7 @@ CREATE POLICY "Users can delete own messages"
   USING (auth.uid() = user_id);
 
 -- ============================================
--- 4. Storage Buckets and Policies
+-- 5. Storage Buckets and Policies
 -- ============================================
 
 -- Note: Run these in the Supabase Dashboard > Storage section
@@ -250,7 +299,7 @@ CREATE POLICY "Authenticated users can view preview images"
   USING (bucket_id = 'assets-preview');
 
 -- ============================================
--- 5. Functions and Triggers
+-- 6. Functions and Triggers
 -- ============================================
 
 -- Function to update updated_at timestamp

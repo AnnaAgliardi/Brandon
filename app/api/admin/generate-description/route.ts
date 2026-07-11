@@ -48,6 +48,14 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // Validate file size (10MB max)
+    if (imageFile.size > 10 * 1024 * 1024) {
+      return NextResponse.json(
+        { error: 'File size too large. Maximum size is 10MB.' },
+        { status: 400 }
+      )
+    }
+
     // Convert File to Buffer
     const arrayBuffer = await imageFile.arrayBuffer()
     const imageBuffer = Buffer.from(arrayBuffer)
@@ -121,10 +129,20 @@ export async function POST(request: NextRequest) {
       ...geminiResponse.keywords,
     ]
 
-    // Get preview URL
-    const {
-      data: { publicUrl: previewUrl },
-    } = supabaseAdmin.storage.from('assets-preview').getPublicUrl(previewFileName)
+    // Get preview URL for the admin review UI. The buckets are private, so
+    // issue a short-lived signed URL instead of a public one.
+    const { data: signedData, error: signError } = await supabaseAdmin.storage
+      .from('assets-preview')
+      .createSignedUrl(previewFileName, 60 * 60)
+
+    if (signError || !signedData?.signedUrl) {
+      console.error('Error signing preview URL:', signError)
+      return NextResponse.json(
+        { error: 'Failed to generate preview URL' },
+        { status: 500 }
+      )
+    }
+    const previewUrl = signedData.signedUrl
 
     // Build response
     const response = {
@@ -144,13 +162,13 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error('Error in generate-description:', error)
 
-    if (error.message === 'Admin access required') {
-      return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
+    if (error.name === 'AuthError') {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.message === 'Admin access required' ? 403 : 401 }
+      )
     }
 
-    return NextResponse.json(
-      { error: error.message || 'Internal server error' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

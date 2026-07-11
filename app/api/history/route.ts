@@ -55,10 +55,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ messages: messages || [] })
   } catch (error: any) {
     console.error('Error in history GET:', error)
-    return NextResponse.json(
-      { error: error.message || 'Internal server error' },
-      { status: error.message === 'Not authenticated' ? 401 : 500 }
-    )
+    if (error.name === 'AuthError') {
+      return NextResponse.json({ error: error.message }, { status: 401 })
+    }
+
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }
 
@@ -103,9 +104,10 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ success: true, message: 'Chat history cleared' })
   } catch (error: any) {
     console.error('Error in history DELETE:', error)
-    return NextResponse.json(
-      { error: error.message || 'Internal server error' },
-      { status: error.message === 'Not authenticated' ? 401 : 500 }
-    )
+    if (error.name === 'AuthError') {
+      return NextResponse.json({ error: error.message }, { status: 401 })
+    }
+
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

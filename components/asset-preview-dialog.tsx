@@ -12,6 +12,8 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Download } from 'lucide-react'
 import { BrandonAsset } from '@/lib/types'
+import { downloadFromStorage } from '@/lib/storage'
+import { StorageImage } from '@/components/storage-image'
 
 interface AssetPreviewDialogProps {
     asset: BrandonAsset | null
@@ -26,17 +28,13 @@ export function AssetPreviewDialog({
 }: AssetPreviewDialogProps) {
     if (!asset) return null
 
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-    const fullUrl = asset.storage_path && supabaseUrl
-        ? `${supabaseUrl}/storage/v1/object/public/assets-full/${asset.storage_path}`
-        : ''
-
-    const handleDownload = () => {
-        if (!fullUrl) return
-        const link = document.createElement('a')
-        link.href = fullUrl
-        link.download = asset.storage_path?.split('/').pop() || 'asset.jpg'
-        link.click()
+    const handleDownload = async () => {
+        if (!asset.storage_path) return
+        try {
+            await downloadFromStorage('assets-full', asset.storage_path)
+        } catch (error) {
+            console.error('Error downloading asset:', error)
+        }
     }
 
     return (
@@ -52,9 +50,10 @@ export function AssetPreviewDialog({
                 <div className="space-y-6">
                     {/* Image Preview */}
                     <div className="border rounded-lg p-4 flex justify-center bg-secondary/10">
-                        {fullUrl ? (
-                            <img
-                                src={fullUrl}
+                        {asset.storage_path ? (
+                            <StorageImage
+                                bucket="assets-full"
+                                path={asset.storage_path}
                                 alt={asset.label || 'Asset preview'}
                                 className="max-h-[60vh] object-contain rounded"
                             />

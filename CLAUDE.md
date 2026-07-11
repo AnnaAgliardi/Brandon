@@ -282,7 +282,10 @@ All API routes require authentication via Supabase Auth. Admin routes additional
 ### Rate Limiting
 
 - **Limit**: 20 requests per minute per user
-- **Implementation**: In-memory store in `lib/rate-limit.ts`
+- **Implementation**: `lib/rate-limit.ts`. Uses Upstash Redis (fixed window) when
+  `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` are set — required for reliable
+  enforcement on serverless hosts (Vercel), where per-instance memory is bypassable.
+  Falls back to an in-memory store when unset or when Redis errors.
 - **Response on Limit**: 429 status with retry-after timestamp
 
 ---
