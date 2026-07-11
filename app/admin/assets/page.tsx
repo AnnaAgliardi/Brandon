@@ -3,6 +3,8 @@
 import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { getSupabaseClientOrNull } from '@/lib/supabase-browser'
+import { downloadFromStorage } from '@/lib/storage'
+import { StorageImage } from '@/components/storage-image'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -193,13 +195,11 @@ export default function AssetsManagerPage() {
                 : selectedAsset.preview_path
         const bucket = format === 'original' ? 'assets-full' : 'assets-preview'
 
-        const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/${bucket}/${path}`
-
-        // Download
-        const link = document.createElement('a')
-        link.href = url
-        link.download = path.split('/').pop() || 'asset.jpg'
-        link.click()
+        try {
+            await downloadFromStorage(bucket, path)
+        } catch (err) {
+            console.error('Error downloading asset:', err)
+        }
     }
 
     async function handleDelete() {
@@ -313,12 +313,6 @@ export default function AssetsManagerPage() {
             setIsBulkDeleting(false)
         }
     }
-
-    const getPreviewUrl = (path: string) =>
-        `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/assets-preview/${path}`
-
-    const getFullUrl = (path: string) =>
-        `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/assets-full/${path}`
 
     const stats = {
         total: assets.length,
@@ -541,8 +535,9 @@ export default function AssetsManagerPage() {
                                     </div>
 
                                     <div className="aspect-[4/3] relative bg-slate-100 overflow-hidden">
-                                        <img
-                                            src={getPreviewUrl(asset.preview_path)}
+                                        <StorageImage
+                                            bucket="assets-preview"
+                                            path={asset.preview_path}
                                             alt="Asset preview"
                                             className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
                                         />
@@ -586,8 +581,9 @@ export default function AssetsManagerPage() {
                         {/* Left: Image */}
                         <div className="bg-slate-100 flex items-center justify-center p-8 relative group">
                             {selectedAsset && (
-                                <img
-                                    src={getFullUrl(selectedAsset.storage_path)}
+                                <StorageImage
+                                    bucket="assets-full"
+                                    path={selectedAsset.storage_path}
                                     alt="Full preview"
                                     className="max-w-full max-h-[500px] object-contain rounded-lg border border-white/70"
                                 />

@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import { getSupabaseClientOrNull } from '@/lib/supabase-browser'
 import { ChatMessage, BrandonAsset } from '@/lib/types'
 import { AssetCard } from '@/components/asset-card'
+import { StorageImage } from '@/components/storage-image'
 import { ThinkingIndicator } from '@/components/thinking-indicator'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Button } from '@/components/ui/button'
@@ -570,21 +571,27 @@ export default function ChatPage() {
                       <div className="flex flex-col items-end gap-2 max-w-2xl">
                         {(message.image || message.image_url) && (
                           <div className="rounded-2xl overflow-hidden border border-blue-100 bg-muted max-w-[200px]">
-                            <img
-                              src={
-                                message.image ||
-                                (message.image_url
-                                  ? `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/assets-preview/${message.image_url}`
-                                  : '')
-                              }
-                              alt="User upload"
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover"
-                              onError={(e) => {
-                                ; (e.target as HTMLImageElement).style.display = 'none'
-                              }}
-                            />
+                            {message.image ? (
+                              <img
+                                src={message.image}
+                                alt="User upload"
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                                onError={(e) => {
+                                  ; (e.target as HTMLImageElement).style.display = 'none'
+                                }}
+                              />
+                            ) : (
+                              <StorageImage
+                                bucket="assets-preview"
+                                path={message.image_url}
+                                alt="User upload"
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                            )}
                           </div>
                         )}
                         <div className="bg-secondary text-secondary-foreground rounded-2xl px-5 py-3 text-base">

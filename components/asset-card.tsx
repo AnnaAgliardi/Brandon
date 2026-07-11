@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import { BrandonAsset } from '@/lib/types'
+import { downloadFromStorage } from '@/lib/storage'
+import { StorageImage } from '@/components/storage-image'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { ExternalLink, Download } from 'lucide-react'
@@ -11,30 +13,14 @@ interface AssetCardProps {
 
 export function AssetCard({ asset, onPreview }: AssetCardProps) {
   const [isDownloading, setIsDownloading] = useState(false)
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const previewUrl = asset.preview_path && supabaseUrl
-    ? `${supabaseUrl}/storage/v1/object/public/assets-preview/${asset.preview_path}`
-    : '/placeholder.png'
 
   const handleDownload = async (e: React.MouseEvent) => {
     e.stopPropagation()
-    if (!asset.storage_path || !supabaseUrl || isDownloading) return
+    if (!asset.storage_path || isDownloading) return
 
     try {
       setIsDownloading(true)
-      const fullUrl = `${supabaseUrl}/storage/v1/object/public/assets-full/${asset.storage_path}`
-
-      const response = await fetch(fullUrl)
-      const blob = await response.blob()
-      const url = window.URL.createObjectURL(blob)
-
-      const link = document.createElement('a')
-      link.href = url
-      link.download = asset.storage_path.split('/').pop() || 'asset.jpg'
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      window.URL.revokeObjectURL(url)
+      await downloadFromStorage('assets-full', asset.storage_path)
     } catch (error) {
       console.error('Error downloading asset:', error)
     } finally {
@@ -49,15 +35,14 @@ export function AssetCard({ asset, onPreview }: AssetCardProps) {
     >
       <CardHeader className="p-0">
         <div className="relative aspect-video overflow-hidden rounded-t-lg">
-          <img
-            src={previewUrl}
+          <StorageImage
+            bucket="assets-preview"
+            path={asset.preview_path}
+            fallbackSrc="/placeholder.png"
             alt={asset.label}
             loading="lazy"
             decoding="async"
             className="w-full h-full object-cover"
-            onError={(e) => {
-              ; (e.target as HTMLImageElement).src = '/placeholder.png'
-            }}
           />
         </div>
       </CardHeader>

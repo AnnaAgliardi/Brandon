@@ -129,10 +129,20 @@ export async function POST(request: NextRequest) {
       ...geminiResponse.keywords,
     ]
 
-    // Get preview URL
-    const {
-      data: { publicUrl: previewUrl },
-    } = supabaseAdmin.storage.from('assets-preview').getPublicUrl(previewFileName)
+    // Get preview URL for the admin review UI. The buckets are private, so
+    // issue a short-lived signed URL instead of a public one.
+    const { data: signedData, error: signError } = await supabaseAdmin.storage
+      .from('assets-preview')
+      .createSignedUrl(previewFileName, 60 * 60)
+
+    if (signError || !signedData?.signedUrl) {
+      console.error('Error signing preview URL:', signError)
+      return NextResponse.json(
+        { error: 'Failed to generate preview URL' },
+        { status: 500 }
+      )
+    }
+    const previewUrl = signedData.signedUrl
 
     // Build response
     const response = {
